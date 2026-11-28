@@ -15,6 +15,7 @@
 }
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text)}
+html{overscroll-behavior-y:none} /* ブラウザの引っぱり更新を止め、アプリの「引っぱって更新」を使う */
 body{font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;font-size:16px;line-height:1.55;
   padding-bottom:calc(72px + env(safe-area-inset-bottom))}
 header{padding:14px 16px 4px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
@@ -267,13 +268,57 @@ function render(){
 }
 
 // ===== タブ =====
-function show(tab){
+function show(tab, fromHistory){
+  // 戻る（2026-11-29）：タブを変えるたびに履歴を1つ積み、端末の「戻る」で前のタブへ。最初の画面（今日）で押すと普通に閉じる
+  if (!fromHistory && !(history.state && history.state.tt === tab)) history.pushState({ tt: tab }, '');
   document.querySelectorAll('nav button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
   document.querySelectorAll('main section').forEach((s) => { s.hidden = s.id !== 'tab-' + tab; });
   if (tab === 'set') renderSet();
   window.scrollTo(0, 0);
 }
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.tab)));
+history.replaceState({ tt: 'today' }, '');
+window.addEventListener('popstate', (e) => { show((e.state && e.state.tt) || 'today', true); });
+
+// ===== 引っぱって更新（2026-11-29）＝カレンダーを取り直し、アプリの新しい版があれば入れ替える =====
+// 引っぱって更新（2026-11-29 本人「スマホの『戻る』と『更新』の操作を設定して」）
+// いちばん上で指を下へ引くと「離すと更新」→離すと onRefresh()。入力欄の上・2本指・横スワイプでは動かない。
+// ブラウザ自身の引っぱり更新とぶつからないよう、CSSで html { overscroll-behavior-y: none; } にしておく
+function pullToRefresh(onRefresh) {
+  const TH = 80, bar = document.createElement('div');
+  bar.setAttribute('aria-hidden', 'true');
+  bar.style.cssText = 'position:fixed;left:50%;top:0;z-index:9999;transform:translate(-50%,-60px);padding:8px 16px;border-radius:0 0 12px 12px;' +
+    'background:rgba(30,30,30,.86);color:#fff;font:600 13px/1.4 system-ui,sans-serif;letter-spacing:.04em;pointer-events:none;opacity:0;transition:none;' +
+    'padding-top:calc(8px + env(safe-area-inset-top,0px))';
+  document.body.appendChild(bar);
+  let y0 = null, x0 = 0, dy = 0, busy = false;
+  const reset = () => { bar.style.transition = 'transform .2s, opacity .2s'; bar.style.transform = 'translate(-50%,-60px)'; bar.style.opacity = '0'; };
+  addEventListener('touchstart', e => {
+    const t = e.target;
+    y0 = (!busy && e.touches.length === 1 && (document.scrollingElement || document.documentElement).scrollTop <= 0 &&
+      !(t.closest && t.closest('input,textarea,select,[contenteditable],[data-noptr]'))) ? e.touches[0].clientY : null;
+    x0 = e.touches[0].clientX; dy = 0; bar.style.transition = 'none';
+  }, { passive: true });
+  addEventListener('touchmove', e => {
+    if (y0 === null) return;
+    dy = e.touches[0].clientY - y0;
+    if (Math.abs(e.touches[0].clientX - x0) > Math.abs(dy)) { y0 = null; reset(); return; }   // 横に動かしたら引っぱりではない
+    if (dy <= 0) { bar.style.opacity = '0'; return; }
+    bar.textContent = dy > TH ? '↻ 離すと更新' : '↓ 引っぱって更新';
+    bar.style.transform = 'translate(-50%,' + (Math.min(dy, TH + 40) * 0.6 - 60) + 'px)';
+    bar.style.opacity = String(Math.min(1, dy / TH));
+  }, { passive: true });
+  addEventListener('touchend', () => {
+    if (y0 !== null && dy > TH) {
+      busy = true; bar.textContent = '更新しています…';
+      Promise.resolve().then(onRefresh).catch(() => {}).then(() => { busy = false; reset(); });
+    } else reset();
+    y0 = null; dy = 0;
+  });
+}
+pullToRefresh(() => Promise.race([refresh(), new Promise((r) => setTimeout(r, 5000))])
+  .then(() => navigator.serviceWorker && navigator.serviceWorker.getRegistration())
+  .then((r) => r && r.update()).catch(() => {}).then(() => location.reload()));
 
 render(); refresh();
 setInterval(render, 30000);
